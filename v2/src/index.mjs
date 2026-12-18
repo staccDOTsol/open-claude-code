@@ -166,15 +166,18 @@ async function main() {
         }
     }
 
+    // Auto is the OpenZoo cheap race. Ignore ~/.claude model pins; only an
+    // explicit -m/--model flag leaves Auto.
     let model = args.model || process.env.ANTHROPIC_MODEL || '';
     const catalog = await fetchZooModels();
-    const wantAuto = isAutoModel(args.model) || args.model === 'openzoo/auto' || isAutoModel(model);
-    if (wantAuto || (!args.model && !process.env.ANTHROPIC_MODEL && catalog.length)) {
-        model = await resolveApiModel(wantAuto ? 'auto' : model, { catalog });
+    const unpinned = !args.model && !process.env.ANTHROPIC_MODEL;
+    const wantAuto = unpinned || isAutoModel(args.model) || args.model === 'openzoo/auto' || isAutoModel(model);
+    if (wantAuto) {
+        model = await resolveApiModel('auto', { catalog });
+        settings.autoRace = true;
     } else if (!model) {
         model = pickDefaultModel(catalog);
     }
-    if (wantAuto) settings.autoRace = true;
 
     const loop = createAgentLoop({
         model,

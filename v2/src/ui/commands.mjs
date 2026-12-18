@@ -1,5 +1,5 @@
 /**
- * Slash Commands — all 39 commands from Claude Code.
+ * Slash Commands — Claude Code commands plus /goal.
  *
  * Each command is a function(args, state) that returns a string response.
  * Commands are invoked via /command-name in the REPL.
@@ -23,6 +23,7 @@ import {
     saveSubscription,
     subscriptionPublicView,
 } from '../core/openzoo.mjs';
+import { clearGoal, isGoalActive, setGoal } from '../core/goal.mjs';
 
 const checkpoints = new CheckpointManager();
 const promptCache = new PromptCache();
@@ -155,6 +156,14 @@ export const COMMANDS = {
             state._autoRace = false;
             if (state._settings) state._settings.autoRace = false;
             return `Fast mode ON — using ${state.model} (haiku-class)`;
+        },
+    },
+
+    '/auto': {
+        description: 'Use the OpenZoo Auto classifier (not a pinned model)',
+        handler(_args, state) {
+            state.model = 'openzoo/auto';
+            return 'Model: Auto (zoo classifier).';
         },
     },
 
@@ -531,6 +540,24 @@ export const COMMANDS = {
         },
     },
 
+    '/goal': {
+        description: 'Set, show, or clear the session goal (keeps the agent working)',
+        handler(args, state) {
+            const trimmed = (args || '').trim();
+            if (!trimmed) {
+                return isGoalActive(state)
+                    ? `Current goal: ${state.goal}`
+                    : 'No goal set.';
+            }
+            if (/^--?clear$/i.test(trimmed) || /^clear$/i.test(trimmed)) {
+                clearGoal(state);
+                return 'Goal cleared.';
+            }
+            setGoal(state, trimmed);
+            return `Goal set: ${state.goal}`;
+        },
+    },
+
     '/optimize': {
         description: 'Self-optimization router status / report (metaharness)',
         handler(args, state) {
@@ -579,7 +606,11 @@ export function executeCommand(input, state) {
     }
 
     const response = command.handler(args, state);
-    return { response, exit: response === 'EXIT' };
+    const result = { response, exit: response === 'EXIT' };
+    if (cmd === '/goal' && isGoalActive(state) && args.trim() && !/^--?clear$/i.test(args.trim())) {
+        result.run = state.goal;
+    }
+    return result;
 }
 
 /**

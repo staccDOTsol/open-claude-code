@@ -21,8 +21,16 @@ import { Box, Text } from 'ink';
 import Spinner from 'ink-spinner';
 import { renderMarkdown } from './markdown.mjs';
 import { looksLikeToolJsonDump, sanitizeAssistantCanvas } from '../core/savings.mjs';
+import { fetchZooInfo, formatZooStatusLine, displayModelLabel } from '../core/openzoo.mjs';
 
 const h = React.createElement;
+
+/** Ink Box defaults to column — the HUD must stay one wrapping row. */
+export const STATUS_BAR_LAYOUT = {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    width: '100%',
+};
 
 /**
  * Format duration in seconds to human-readable string.
@@ -55,6 +63,7 @@ function formatCost(cost) {
 
 export function StatusBar({ model, tokens, cost, mode, startTime, contextMax, spillLabel }) {
     const [elapsed, setElapsed] = useState(0);
+    const [zooLine, setZooLine] = useState('\u25cf openzoo  \u00b7 x402');
 
     useEffect(() => {
         const interval = setInterval(() => {
@@ -63,22 +72,34 @@ export function StatusBar({ model, tokens, cost, mode, startTime, contextMax, sp
         return () => clearInterval(interval);
     }, [startTime]);
 
+    useEffect(() => {
+        let cancelled = false;
+        const tick = async () => {
+            const info = await fetchZooInfo();
+            if (cancelled) return;
+            setZooLine(formatZooStatusLine(info || {}));
+        };
+        tick();
+        const interval = setInterval(tick, 2000);
+        return () => { cancelled = true; clearInterval(interval); };
+    }, []);
+
     const totalTokens = (tokens?.input || 0) + (tokens?.output || 0);
     const maxCtx = contextMax || 200000;
     const contextPct = Math.min(100, Math.round((totalTokens / maxCtx) * 100));
     const ctxColor = contextPct > 80 ? 'red' : contextPct > 50 ? 'yellow' : 'green';
 
-    return h(Box, null,
+    return h(Box, { ...STATUS_BAR_LAYOUT },
         h(Text, { color: 'cyan', bold: true }, '\u258A '),
         h(Text, { color: 'white' }, 'openzoo-claude'),
         h(Text, { color: 'gray' }, ' \u2502 '),
-        h(Text, { color: 'green' }, model || 'default'),
+        h(Text, { color: 'green' }, displayModelLabel(model)),
         h(Text, { color: 'gray' }, ' \u2502 '),
         h(Text, { color: 'yellow' }, '\u23F1 ', formatDuration(elapsed)),
         h(Text, { color: 'gray' }, ' \u2502 '),
         h(Text, { color: ctxColor }, '\u25CF ', contextPct, '% ctx'),
         h(Text, { color: 'gray' }, ' \u2502 '),
-        h(Text, { color: 'white' }, spillLabel || formatCost(cost || 0)),
+        h(Text, { color: 'yellow' }, zooLine || spillLabel || formatCost(cost || 0)),
         h(Text, { color: 'gray' }, ' \u2502 '),
         h(Text, { color: 'magenta' }, mode || 'default'),
     );
@@ -110,7 +131,7 @@ export function AssistantMessage({ content }) {
 
 export function UserMessage({ content }) {
     if (!content) return null;
-    return h(Box, { marginBottom: 0 },
+    return h(Box, { flexDirection: 'row', marginBottom: 0 },
         h(Text, { color: 'blue', bold: true }, 'You: '),
         h(Text, null, content),
     );
@@ -140,7 +161,7 @@ export function ToolMessage({ name, result, status }) {
         );
     }
 
-    return h(Box, null, ...children);
+    return h(Box, { flexDirection: 'row' }, ...children);
 }
 
 export function ThinkingMessage({ content, expanded }) {
@@ -160,7 +181,7 @@ export function ThinkingMessage({ content, expanded }) {
 }
 
 export function ErrorMessage({ content }) {
-    return h(Box, null,
+    return h(Box, { flexDirection: 'row' },
         h(Text, { color: 'red', bold: true }, 'Error: '),
         h(Text, { color: 'red' }, content),
     );
@@ -214,7 +235,7 @@ export function PermissionPrompt({ toolName, command }) {
 // ---- Loading Indicator ----
 
 export function LoadingIndicator({ tool }) {
-    return h(Box, null,
+    return h(Box, { flexDirection: 'row' },
         h(Text, { color: 'cyan' },
             h(Spinner, { type: 'dots' }),
         ),
@@ -227,7 +248,7 @@ export function LoadingIndicator({ tool }) {
 export function WelcomeBanner({ model, toolCount }) {
     return h(Box, { flexDirection: 'column', marginBottom: 1 },
         h(Text, { bold: true }, 'openzoo-claude'),
-        h(Text, { dimColor: true }, 'Model: ', model || 'default', ' | Tools: ', toolCount || 0),
+        h(Text, { dimColor: true }, 'Model: ', displayModelLabel(model), ' | Tools: ', toolCount || 0),
         h(Text, { dimColor: true }, 'Type your prompt or /help. Press Ctrl+C to exit.'),
     );
 }
