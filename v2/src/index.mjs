@@ -27,8 +27,10 @@ import {
     detectAndApplyZooEnv,
     fetchZooModels,
     isAutoModel,
+    pickDefaultModel,
     resolveApiModel,
 } from './core/openzoo.mjs';
+import { isElectronAsNode } from './core/electron.mjs';
 import { sanitizeAssistantCanvas } from './core/savings.mjs';
 import {
     assistantMessage,
@@ -64,6 +66,10 @@ async function main() {
     // without the openzoo wrapper. Payment is not a boot gate.
     const zoo = await detectAndApplyZooEnv(process.env);
     delete process.env.ANTHROPIC_API_KEY;
+    if (isElectronAsNode()) {
+        // Already running as this .mjs under Electron execPath — do not spawn `node`.
+        process.env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE || '1';
+    }
 
     const args = parseArgs(rawArgv);
 
@@ -160,11 +166,18 @@ async function main() {
         }
     }
 
-    // Auto is the OpenZoo classifier. Ignore ~/.claude model pins (grok 4.6, sonnet-5).
-    // Only an explicit -m/--model flag leaves Auto.
-    let model = args.model || 'openzoo/auto';
+    // Auto is the OpenZoo cheap race. Ignore ~/.claude model pins; only an
+    // explicit -m/--model flag leaves Auto.
+    let model = args.model || process.env.ANTHROPIC_MODEL || '';
     const catalog = await fetchZooModels();
-    if (!args.model || isAutoModel(model)) model = 'openzoo/auto';
+    const unpinned = !args.model && !process.env.ANTHROPIC_MODEL;
+    const wantAuto = unpinned || isAutoModel(args.model) || args.model === 'openzoo/auto' || isAutoModel(model);
+    if (wantAuto) {
+        model = await resolveApiModel('auto', { catalog });
+        settings.autoRace = true;
+    } else if (!model) {
+        model = pickDefaultModel(catalog);
+    }
 
     const loop = createAgentLoop({
         model,
@@ -186,6 +199,23 @@ async function main() {
     loop.state._checkpointManager = checkpointManager;
     loop.state._promptCache = promptCache;
     loop.state._zooCatalog = catalog;
+    loop.state._settings = settings;
+    loop.state._autoRace = Boolean(settings.autoRace);
+
+    if (args.appendSystemPrompt) {
+        loop.state.systemPrompt = `${loop.state.systemPrompt || ''}\n\n${args.appendSystemPrompt}`;
+    }
+
+    // New chats stay isolated. --resume is the only auto-load of session.json.
+    if (args.resume) {
+        sessionManager.resume(loop.state);
+    }
+
+    if (!catalog.length) {
+        fetchZooModels().then((ids) => {
+            if (ids?.length) loop.state._zooCatalog = ids;
+        }).catch(() => {});
+    }
 
     telemetry.track('session.start', { model: loop.state.model });
 
@@ -254,6 +284,8 @@ async function main() {
         } else {
             console.log('');
         }
+        const hud = loop.state._spillHud?.format?.();
+        if (hud) process.stderr.write(`\x1b[2m${hud}\x1b[0m\n`);
 
         await cleanup();
     } else {

@@ -51,7 +51,8 @@ export function isZooBase(url) {
 
 export function isAutoModel(id) {
     const s = String(id || '').trim().toLowerCase();
-    return !s || AUTO_IDS.has(s) || s === 'auto';
+    if (!s) return false;
+    return AUTO_IDS.has(s);
 }
 
 /**
@@ -86,6 +87,77 @@ export function infoUrl(base) {
 
 export function subscriptionFile(home = os.homedir(), env = process.env) {
     return env.OPENZOO_SUBSCRIPTION_PATH || path.join(home, '.openzoo', 'subscription.json');
+}
+
+function titleCase(id) {
+    const s = String(id || '').trim();
+    if (!s) return '';
+    return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/**
+ * Persist a subscription key (chmod 600). Never log the value.
+ * Same on-disk shape as OpenZoo `subscription.js`.
+ */
+export function saveSubscription(rec, {
+    home = os.homedir(),
+    env = process.env,
+    writeFile = fs.writeFileSync,
+    mkdir = fs.mkdirSync,
+    rename = fs.renameSync,
+    chmod = fs.chmodSync,
+} = {}) {
+    const key = String(rec?.key || '').trim();
+    if (!key) return null;
+    const file = subscriptionFile(home, env);
+    const payload = {
+        key,
+        tier: rec.tier ? String(rec.tier) : null,
+        tierName: rec.tierName ? String(rec.tierName) : (rec.tier ? titleCase(rec.tier) : null),
+        sessionId: rec.sessionId ? String(rec.sessionId) : null,
+        savedAt: Date.now(),
+    };
+    mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp`;
+    writeFile(tmp, JSON.stringify(payload), { mode: 0o600 });
+    try { chmod(tmp, 0o600); } catch { /* windows */ }
+    rename(tmp, file);
+    return payload;
+}
+
+export function clearSubscription({
+    home = os.homedir(),
+    env = process.env,
+    unlink = fs.unlinkSync,
+} = {}) {
+    const file = subscriptionFile(home, env);
+    try { unlink(file); } catch { /* already gone */ }
+    return file;
+}
+
+/**
+ * A paste is either the bearer key itself, or the site's success URL
+ * (`/billing/done?session=cs_…`). Handlers stay sync — session URLs
+ * are not fetched here; tell the user to paste the key.
+ */
+export function parseSubscriptionPaste(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return { error: 'empty' };
+    let session = '';
+    try {
+        if (/^https?:\/\//i.test(raw) || raw.includes('session=')) {
+            const url = new URL(raw, BILLING_ORIGIN);
+            session = url.searchParams.get('session') || url.searchParams.get('session_id') || '';
+        }
+    } catch { /* not a URL */ }
+    if (!session) {
+        const m = /(?:session_id|session)=([A-Za-z0-9_]+)/.exec(raw);
+        if (m) session = m[1];
+    }
+    if (session) return { session };
+    if (/^https?:\/\//i.test(raw)) return { error: 'no session in URL' };
+    if (raw.length < 8 || /\s/.test(raw)) return { error: 'not a key' };
+    return { key: raw };
 }
 
 /**
@@ -289,14 +361,103 @@ export function pickClassifierModel(catalog) {
     return notHuge || pickDefaultModel(ids);
 }
 
+export function pickRaceCandidates(catalog, y = 3) {
+    const ids = (Array.isArray(catalog) ? catalog : []).filter(id => id && !isAutoModel(id) && !/opus|claude-opus-5/i.test(id));
+    const rank = (id) => (/haiku|mini|flash|lightning|small|nano/i.test(id) ? 0 : /sonnet|fable/i.test(id) ? 1 : 2);
+    return [...ids].sort((a, b) => rank(a) - rank(b)).slice(0, y);
+}
+
 /**
- * Auto is the OpenZoo classifier/race (openzoo/auto). Never pin it to a
- * catalog id like anthropic/claude-sonnet-5 or grok-4.6 — the zoo does that.
+ * Bind/spill the outbound prefix. When the HUD multiple is under 5, the gate
+ * is 2k tokens — not a ~16k prefix. Session-wide ~2× is cheap-vs-cheap.
+ */
+export function bindMessagesForSend(messages, { tokenGate = 2000, estimate } = {}) {
+    const list = Array.isArray(messages) ? messages : [];
+    const est = estimate || ((m) => Math.ceil(JSON.stringify(m || []).length / 4));
+    if (est(list) <= tokenGate) return list;
+    let kept = list.slice();
+    while (kept.length > 2 && est(kept) > tokenGate) {
+        kept = kept.slice(1);
+    }
+    if (kept.length < list.length) {
+        return [{ role: 'user', content: '[bound prefix — zoo spill]' }, ...kept];
+    }
+    return kept;
+}
+
+export function messagesWereBound(original, bound) {
+    if (!Array.isArray(original) || !Array.isArray(bound)) return false;
+    if (bound.length !== original.length) return true;
+    return bound[0]?.content === '[bound prefix — zoo spill]';
+}
+
+const CLASSIFIER_MAX_TOKENS = 64;
+
+/**
+ * Tiny classifier for Auto race / permission. Never opus. Tiny max_tokens.
+ * Heuristic first; optional paid call via classifyFetch.
+ */
+export function classifyRaceWinnerHeuristic(replies, { bar = 0.7 } = {}) {
+    if (!replies?.length) return { model: null, score: 0 };
+    const scored = replies.map((r, i) => {
+        const text = extractReplyText(r.result);
+        const err = /^(Error:|Payment required|OpenZoo API error)/m.test(text);
+        const score = err ? 0 : Math.min(1, (text || '').length / 200);
+        return { model: r.model, score, index: i, text };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    const best = scored[0];
+    if (best && best.score >= bar) return best;
+    const last = replies[replies.length - 1];
+    return { model: last.model, score: 0, reason: 'last_of_x' };
+}
+
+export function extractReplyText(result) {
+    if (!result) return '';
+    if (typeof result === 'string') return result;
+    const blocks = result.content || [];
+    return blocks.filter(b => b.type === 'text').map(b => b.text || '').join('');
+}
+
+export async function classifyRaceWinner(replies, opts = {}) {
+    const heuristic = classifyRaceWinnerHeuristic(replies, opts);
+    const catalog = opts.catalog || [];
+    const model = pickClassifierModel(catalog);
+    if (/opus/i.test(model)) return heuristic;
+    if (typeof opts.classifyFetch !== 'function') return heuristic;
+
+    const excerpts = replies.map((r, i) => `#${i} ${r.model}: ${extractReplyText(r.result).slice(0, 240)}`).join('\n');
+    try {
+        const res = await opts.classifyFetch({
+            model,
+            max_tokens: CLASSIFIER_MAX_TOKENS,
+            messages: [{
+                role: 'user',
+                content: `Pick the best reply index (0-${replies.length - 1}) as JSON {"i":n,"score":0-1}.\n${excerpts}`,
+            }],
+        });
+        const text = extractReplyText(res);
+        const m = /\{[^}]*\}/.exec(text || '');
+        const parsed = m ? JSON.parse(m[0]) : null;
+        const i = Number(parsed?.i);
+        const score = Number(parsed?.score);
+        if (Number.isInteger(i) && replies[i] && score >= (opts.bar ?? 0.7)) {
+            return { model: replies[i].model, score };
+        }
+    } catch {
+        // fall through — last of X
+    }
+    return heuristic;
+}
+
+/**
+ * Never return openzoo/auto. Resolve Auto via the zoo catalog.
  */
 export async function resolveApiModel(requested, opts = {}) {
     const id = String(requested || '').trim();
-    if (!id || isAutoModel(id)) return 'openzoo/auto';
-    return id;
+    if (id && !isAutoModel(id)) return id;
+    const catalog = opts.catalog || await fetchZooModels(opts);
+    return pickDefaultModel(catalog);
 }
 
 /**
@@ -355,9 +516,10 @@ export function parseSpillHeaders(headers) {
     return { corpusChars: corpus, sentChars: sent, bound };
 }
 
-export function bindTokenGate(sessionMultiple) {
-    // When the green HUD multiple is under 5, bind/spill at 2k tokens.
-    if (sessionMultiple == null || sessionMultiple < 5) return 2000;
+export function bindTokenGate(sessionMultiple, { auto = false } = {}) {
+    // Thin HUD / Auto: bind at 2k, not a ~16k prefix gate.
+    // Same cut OpenZoo decideChatSpill uses when auto or dollarX < 5.
+    if (auto || sessionMultiple == null || sessionMultiple < 5) return 2000;
     return 16000;
 }
 
@@ -415,12 +577,22 @@ export function createSpillHud() {
         corpusChars: 0,
         sentChars: 0,
         lastMultiple: null,
+        clientBound: false,
+        /** Paint spilled × as soon as the client binds — do not wait for headers. */
+        markBound() {
+            this.clientBound = true;
+            if (this.spilledCalls < 1) this.spilledCalls = 1;
+            return this;
+        },
         note(headers, fallbackSent = 0) {
             const parsed = parseSpillHeaders(headers);
             const sent = parsed.sentChars || fallbackSent;
             const corpus = parsed.corpusChars;
             this.calls += 1;
-            if (parsed.bound || corpus > 0) this.spilledCalls += 1;
+            const headerBound = parsed.bound || corpus > 0;
+            if (headerBound || this.clientBound) {
+                this.spilledCalls = Math.max(this.spilledCalls, headerBound ? this.calls : 1);
+            }
             this.corpusChars += corpus;
             this.sentChars += sent;
             this.lastMultiple = spillMultiple({ corpusChars: corpus, sentChars: sent });
@@ -433,7 +605,9 @@ export function createSpillHud() {
             const session = this.sessionMultiple();
             const parts = [];
             if (session != null) parts.push(`${session.toFixed(2)}× session`);
-            if (this.spilledCalls > 0) parts.push(`spilled ×${this.spilledCalls}`);
+            if (this.spilledCalls > 0 || this.clientBound) {
+                parts.push(`spilled ×${Math.max(this.spilledCalls, 1)}`);
+            }
             return parts.join(' · ');
         },
     };
@@ -452,17 +626,33 @@ export async function raceFirstX(candidates, {
 } = {}) {
     const list = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
     if (!list.length) throw new Error('raceFirstX: no candidates');
-    if (list.length === 1) return { winner: list[0], replies: [], reason: 'single' };
+    if (list.length === 1) {
+        const result = typeof runOne === 'function' ? await runOne(list[0]) : null;
+        return { winner: list[0], replies: result ? [{ model: list[0], result }] : [], reason: 'single' };
+    }
 
+    // First X replies back out of Y — classify then; do not wait for the rest
+    // of Y, and do not wait until X pass a bar.
     const replies = [];
-    await Promise.all(list.map(async (model) => {
-        try {
-            const result = await runOne(model);
-            if (replies.length < firstX) replies.push({ model, result });
-        } catch {
-            // loser / error — ignore
+    await new Promise((resolve) => {
+        let done = false;
+        let pending = list.length;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        for (const model of list) {
+            Promise.resolve()
+                .then(() => runOne(model))
+                .then((result) => {
+                    if (done) return;
+                    replies.push({ model, result });
+                    if (replies.length >= firstX) finish();
+                })
+                .catch(() => {})
+                .finally(() => {
+                    pending -= 1;
+                    if (pending <= 0) finish();
+                });
         }
-    }));
+    });
 
     if (!replies.length) throw new Error('raceFirstX: no replies');
     if (replies.length === 1) return { winner: replies[0].model, replies, reason: 'only_reply' };
